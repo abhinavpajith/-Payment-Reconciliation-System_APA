@@ -1,146 +1,365 @@
-<div align="center">
 
-<img src="assets/logo.svg" alt="tx-recon logo" width="500"/>
+# Payment Reconciliation System
 
-# Transaction Reconciliation
+An event-driven data engineering pipeline for validating payment transactions across gateways, settlement providers, and bank statements.
 
-Local lakehouse pipeline that matches payment gateway webhooks against bank settlement files.
+The system brings together streaming ingestion, schema validation, distributed event processing, and lakehouse-based reconciliation to identify financial discrepancies and maintain an auditable transaction record.
 
-[![CI](https://github.com/DhanushPillay/tx-recon/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DhanushPillay/tx-recon/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/DhanushPillay/tx-recon/branch/main/graph/badge.svg)](https://codecov.io/gh/DhanushPillay/tx-recon)
-[![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org)
+**Core technologies:** Python · Apache Kafka · Avro · Apache Spark · Apache Iceberg · MinIO · Project Nessie · Trino · Metabase · Docker
 
-</div>
+---
 
-## What this is
+## 1. The Problem
 
-A pipeline that solves one problem: the gateway says it collected Rs.X, the bank says it settled Rs.Y, and the difference should equal the fee (MDR + GST). If it does not, something needs investigation.
+A successful payment does not necessarily mean that the merchant has received the correct settlement.
 
-**The problem in numbers:** every online payment creates two records, the gateway's webhook ("we collected Rs.1,000") and the bank's settlement file days later ("we settled Rs.976.40"). The gap is the Merchant Discount Rate (MDR, the gateway's cut) plus GST on that fee. Finance teams match these by hand to catch overcharging and delayed closes.
+A payment typically generates information across three independent systems:
 
-**How tx-recon works:** it streams webhooks into an Iceberg table, validates the daily settlement CSV, and joins the two with an Iceberg MERGE that marks each payment as MATCHED, EXCEPTION_FEE_MISMATCH, or EXCEPTION_MISSING_WEBHOOK.
+- **Payment gateway:** Records the amount collected from the customer.
+- **Settlement provider:** Reports the amount payable to the merchant after applicable charges.
+- **Bank statement:** Confirms the amount actually credited to the merchant's account.
 
-## Worked example
+These records may arrive at different times, use different formats, and contain inconsistent transaction references.
 
-A Rs.1,000 (100,000 paise) credit card payment at the default rate:
+Manual reconciliation makes it difficult to identify:
+- Incorrect settlement amounts and fee deductions.
+- Missing or delayed transaction records.
+- Duplicate payment and settlement entries.
+- Currency and transaction-reference inconsistencies.
+- Reversals and unresolved transactions.
+- Differences between provider settlements and actual bank credits.
 
-```
-fee_before_gst = (100000 * 200 + 5000) // 10000 = 2000   (Rs.20, 2% MDR)
-gst_paise      = (2000 * 1800 + 5000) // 10000   = 360    (Rs.3.60, 18% GST on fee)
-net_paise      = 100000 - 2360                     = 97640  (Rs.976.40)
-```
+This project addresses these issues through an automated, multi-source reconciliation pipeline.
 
-If the settlement file says Rs.976.40, the transaction is `MATCHED`. If it says Rs.970.00, it is `EXCEPTION_FEE_MISMATCH`. If there is no webhook for that transaction, it is `EXCEPTION_MISSING_WEBHOOK`.
+## 2. System Overview
 
-## How it works
+The pipeline processes payment information through two primary ingestion paths:
+
+| Processing path | Input | Responsibility |
+|---|---|---|
+| Streaming | Payment gateway webhooks | Capture, decode, deduplicate, and persist transaction events |
+| Batch | Settlement CSV files | Validate provider records and reconcile them against stored transactions |
+| Evidence | MT940 bank statements | Independently verify settlement credits |
+
+All three sources contribute to a centralized Apache Iceberg table.
+
+The reconciliation output is made available through Trino and Metabase for analytical queries and monitoring.
+
+## 3. Architecture
 
 ```mermaid
-%%{init: {"look": "classic", "layout": "dagre", "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 55, "padding": 12, "useMaxWidth": true}}}%%
-flowchart TB
-  accTitle: Three sources, one table
-  accDescr: Gateway webhooks and settlement files write to one Iceberg table, bank statements add evidence, and Trino reads it.
+flowchart TD
+    A[Payment Gateway] --> B[Webhook Producer]
+    B --> C[Apache Kafka / Redpanda]
+    C --> D[Avro Schema Validation]
+    D --> E[Deduplication and DLQ]
+    E --> F[Apache Iceberg]
 
-  GW["Webhooks<br/>Kafka · Avro"]:::src
-  CSV["Settlement files<br/>CSV · Pandera"]:::src
-  BANK["Bank statements<br/>MT940"]:::src
-  WEB[("webhooks<br/>one row per transaction_id")]:::store
-  BI["Trino + Metabase"]:::serve
+    G[Settlement Providers] --> H[Settlement CSV]
+    H --> I[Pandera Validation]
+    I --> J[Apache Spark]
+    J --> F
 
-  GW --> WEB
-  CSV --> WEB
-  BANK -.-> WEB
-  WEB --> BI
+    K[Bank Statements] --> L[MT940 Processing]
+    L --> J
 
-  classDef src fill:#F8FAFC,stroke:#94A3B8,color:#1E293B,stroke-width:1px;
-  classDef serve fill:#F1F5F9,stroke:#94A3B8,color:#334155,stroke-width:1px;
-  classDef store fill:#0F766E,stroke:#0B5F58,color:#FFFFFF,stroke-width:1px;
-  linkStyle default stroke:#94A3B8,stroke-width:1.2px;
+    F --> M[Reconciliation MERGE]
+    M --> N[WAP Branch and Quality Gates]
+    N --> O[Published Iceberg Table]
+
+    O --> P[Trino]
+    P --> Q[Metabase Dashboard]
 ```
 
-Two writers and one evidence leg converge on one table. The streaming lane decodes webhooks, deduplicates them, refuses a batch when the producer's schema id drifts, and parks undecodable rows in a DLQ. The daily batch validates the settlement file, opens a WAP branch, runs the MERGE, ages unresolved rows, and publishes to `main` only when the match-rate and residual gates pass. A failed gate drops the branch.
+### Technology responsibilities
 
-Gateway webhooks say what was collected, settlement files say what the provider will pay out, and MT940 bank statements provide independent evidence that the money actually arrived. Without the bank leg, a gateway-consistent error can look `MATCHED` and still be wrong.
+| Component | Purpose |
+|---|---|
+| Webhooks | Receive payment transaction events |
+| Apache Kafka / Redpanda | Decouple producers and consumers through event streaming |
+| Apache Avro | Serialize events using schema-based contracts |
+| Dead Letter Queue | Isolate records that cannot be decoded or processed |
+| Pandera | Validate incoming settlement data |
+| Apache Spark | Execute large-scale batch transformations and reconciliation |
+| Apache Iceberg | Maintain structured transactional datasets |
+| Project Nessie | Manage catalog references and isolated table branches |
+| MinIO | Provide S3-compatible object storage locally |
+| Trino | Query reconciled datasets |
+| Metabase | Visualize reconciliation results |
 
-Every batch is a branch. Writes land on `ingest/YYYY-MM-DD`; readers only see `main` after the gate passes. All merges are idempotent, so re-runs converge instead of duplicating. Bucket partitioning keeps both sides of the MERGE join in the same bucket.
+## 4. Transaction Processing Lifecycle
 
-`RECONCILIATION_STATUS`: `MATCHED`, `EXCEPTION_FEE_MISMATCH`, `EXCEPTION_MISSING_WEBHOOK`, `EXCEPTION_MISSING_BANK_STATEMENT`, `EXCEPTION_DUPLICATE_SETTLEMENT`, `EXCEPTION_DUPLICATE_WEBHOOK`, `EXCEPTION_INVALID`, `EXCEPTION_CURRENCY_MISMATCH`, `EXCEPTION_LATE_UNRESOLVED`, `EXCEPTION_REVERSAL`, `PENDING_RECONCILIATION`. What each one means is in [docs/DATA_DICTIONARY.md](docs/DATA_DICTIONARY.md).
+### Stage 1 — Event ingestion
 
-Single node (0$): `SPARK_MODE=local` runs Spark on `local[*]` with MinIO, Nessie, Redpanda, and Trino in Docker. LocalStack Terraform proves the cloud IaC without a bill; the same code deploys to S3 + Glue, KMS, and lifecycle policies.
+Payment gateway events enter the system through webhooks.
 
-Full architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The streaming producer publishes events to Kafka using Avro serialization. Consumers validate the incoming schema, process transaction identifiers, and prevent duplicate records from entering the reconciliation dataset.
 
-## Quickstart
+Records that cannot be decoded are routed to a Dead Letter Queue (DLQ).
+
+### Stage 2 — Settlement ingestion
+
+Settlement files are received from payment providers and validated before Spark processing.
+
+The pipeline supports provider-normalized settlement data for Razorpay, Cashfree, and PayU.
+
+Validation covers data contracts, required fields, transaction identifiers, and other integrity checks. Invalid records are quarantined instead of silently entering the reconciliation process.
+
+### Stage 3 — Fee calculation
+
+The expected settlement amount is calculated using integer-based paise arithmetic.
+
+For example, consider a ₹1,000 card transaction:
+
+| Description | Amount |
+|---|---:|
+| Original transaction | ₹1,000.00 |
+| MDR (2%) | ₹20.00 |
+| GST on MDR (18%) | ₹3.60 |
+| Expected settlement | ₹976.40 |
+
+The calculation is performed using integer arithmetic to avoid floating-point precision errors.
+
+```python
+fee_before_gst = (amount_paise * mdr_bps + 5000) // 10000
+gst_paise = (fee_before_gst * gst_bps + 5000) // 10000
+net_paise = amount_paise - fee_before_gst - gst_paise
+```
+
+The system also supports versioned rate cards, effective dates, and merchant-specific overrides.
+
+### Stage 4 — Multi-source reconciliation
+
+The batch pipeline compares gateway transactions with provider settlement records and bank statement evidence.
+
+It evaluates:
+- Transaction identity and amount consistency.
+- Expected versus actual fee deductions.
+- Missing webhook and settlement records.
+- Duplicate transaction entries.
+- Currency mismatches.
+- Reversals and late-arriving records.
+- Actual bank credit evidence.
+
+Reconciliation is performed through Apache Spark and Iceberg MERGE operations.
+
+### Stage 5 — Controlled publishing
+
+The pipeline uses a Write-Audit-Publish (WAP) approach.
+
+Each batch is written to an isolated Iceberg branch rather than immediately modifying the production reference.
+
+Before publishing, the pipeline evaluates quality conditions such as:
+- Minimum reconciliation match rate.
+- Residual and exception thresholds.
+- Late transaction SLA conditions.
+
+A batch is published to `main` only when the required checks pass. Failed batches do not become visible through the production table reference.
+
+This prevents incomplete or invalid reconciliation runs from being published.
+
+## 5. Reconciliation Outcomes
+
+Each transaction receives a status based on the validation and matching results.
+
+| Status | Meaning |
+|---|---|
+| `MATCHED` | Transaction and settlement are reconciled with required evidence |
+| `EXCEPTION_FEE_MISMATCH` | Actual settlement differs from expected fee-adjusted amount |
+| `EXCEPTION_MISSING_WEBHOOK` | Corresponding gateway event is unavailable |
+| `EXCEPTION_MISSING_BANK_STATEMENT` | Independent bank evidence is unavailable |
+| `EXCEPTION_DUPLICATE_SETTLEMENT` | Duplicate settlement entry detected |
+| `EXCEPTION_DUPLICATE_WEBHOOK` | Duplicate webhook event detected |
+| `EXCEPTION_INVALID` | Record fails validation |
+| `EXCEPTION_CURRENCY_MISMATCH` | Transaction currencies are inconsistent |
+| `EXCEPTION_LATE_UNRESOLVED` | Transaction remains unresolved beyond the configured SLA |
+| `EXCEPTION_REVERSAL` | Reversal-related discrepancy detected |
+| `PENDING_RECONCILIATION` | Transaction is awaiting reconciliation |
+
+The complete field definitions and status descriptions are maintained in [`docs/DATA_DICTIONARY.md`](docs/DATA_DICTIONARY.md).
+
+## 6. Reliability and Data Integrity
+
+The system incorporates several controls to make repeated processing and failure recovery safer.
+
+**Idempotent processing**
+
+Repeated batch execution uses idempotent MERGE operations to avoid creating duplicate transaction records.
+
+**Schema enforcement**
+
+Avro schema validation and schema-ID drift detection protect the streaming ingestion path from incompatible event contracts.
+
+**Duplicate detection**
+
+Streaming deduplication and batch-level duplicate checks identify repeated webhook and settlement records.
+
+**Dead Letter Queue**
+
+Undecodable streaming records are isolated for investigation and controlled replay.
+
+**Maker-checker controls**
+
+DLQ replay requires a documented reason and an approver. Corrections are maintained through an append-only journal.
+
+**Input validation**
+
+Pandera contracts, quarantine handling, an issuer-prefixed Luhn PAN guard, and a content-hash file registry strengthen input integrity.
+
+**Controlled data publication**
+
+WAP branches and reconciliation quality gates prevent failed batch runs from being published to the production reference.
+
+## 7. Analytics and Monitoring
+
+Reconciled Iceberg data is queried through Trino and exposed through Metabase.
+
+Example query:
+
+```sql
+SELECT
+    reconciliation_status,
+    COUNT(*) AS transaction_count,
+    SUM(amount_paise) / 100.0 AS total_amount_inr
+FROM nessie.db.webhooks
+GROUP BY reconciliation_status
+ORDER BY transaction_count DESC;
+```
+
+The analytical layer supports transaction-level investigation and aggregate reconciliation monitoring.
+
+See [`docs/DASHBOARD.md`](docs/DASHBOARD.md) for the dashboard walkthrough.
+
+## 8. Performance Evaluation
+
+The implementation has been evaluated using a real financial transaction dataset containing approximately 13.3 million card transactions.
+
+The following results are reported in the repository's benchmark documentation.
+
+| Evaluation | Measured result |
+|---|---:|
+| Kafka producer throughput | 224,237 messages/sec |
+| Kafka-to-Iceberg ingestion | 12,832 rows/sec |
+| Validation throughput — Polars | 7.07M rows/sec |
+| Validation throughput — Manual | 2.93M rows/sec |
+| Validation throughput — Pandera | 1.24M rows/sec |
+| Validation throughput — Pydantic | 132K rows/sec |
+| Iceberg MERGE — 1M rows, 50% update mix | 11.21 sec |
+| Iceberg MERGE — 5M rows, 50% update mix | 19.81 sec |
+| Iceberg MERGE — 12M rows, 50% update mix | 34.32 sec |
+| Full-run reconciliation match rate | 94.71% |
+| End-to-end reconciliation rate | 89.98% |
+
+The full 12.6M-row end-to-end run completed in approximately five minutes, including validation, reconciliation, and analytical mart generation.
+
+**Benchmark interpretation:** The 94.71% result represents the benchmark mix gate, whereas 89.98% is the reported end-to-end reconciliation result. They are separate measurements, not interchangeable accuracy figures.
+
+Detailed methodology and reproducibility instructions are available in [`docs/REAL_DATA.md`](docs/REAL_DATA.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+## 9. Running Locally
+
+The project provides a Docker-based local environment using MinIO, Nessie, Redpanda, Trino, and Metabase.
+
+### Prerequisites
+
+- Docker and Docker Compose
+- Python
+- pip
+
+### Setup
+
+Clone the repository:
 
 ```bash
-cp .env.example .env          # ships working local MinIO credentials
-docker compose up -d          # redpanda, minio, nessie, trino, metabase
+git clone https://github.com/abhinavpajith/-Payment-Reconciliation-System_APA.git
+
+cd -Payment-Reconciliation-System_APA
+```
+
+Create the environment configuration:
+
+```bash
+cp .env.example .env
+```
+
+Start the supporting services:
+
+```bash
+docker compose up -d
+```
+
+Install the project and development dependencies:
+
+```bash
 pip install -e ".[dev]"
+```
+
+Execute the reconciliation pipeline:
+
+```bash
 python -m src.pipeline --date 2026-09-04
 ```
 
-Then query the reconciled table via Trino (`http://localhost:8080`) or Metabase (`http://localhost:3001`, add Trino: host `trino`, port `8080`, catalog `nessie`, schema `db`). Full setup and the complete command list: [docs/LOCAL_SETUP.md](docs/LOCAL_SETUP.md#make-targets).
+### Access the services
 
-## Configuration
+| Service | Local endpoint |
+|---|---|
+| Trino | http://localhost:8080 |
+| Metabase | http://localhost:3001 |
 
-Every knob is declared in [.env.example](.env.example) with a comment saying what it does and what breaks when it is wrong. A contract test fails if the code reads a variable that file does not declare, so a knob added to the code cannot ship undocumented.
+For Metabase, configure the Trino connection with:
 
-## What it handles
-
-- **Exact fee math.** Integer-only paise arithmetic, versioned rate cards with effective dates, per-merchant overrides, and a differential test that proves the Python and Spark SQL implementations agree across the full instrument × merchant × date × amount grid.
-- **Three independent legs.** Gateway webhooks, provider settlement files (Razorpay, Cashfree, PayU), and MT940 bank statements. When the third leg runs, a `MATCHED` row needs independent bank evidence.
-- **Provider batch identity.** Reconcile by provider batch rather than calendar date, with per-provider lag and one global late-SLA threshold, so cut-offs do not create false missing-webhook exceptions.
-- **Fail-closed ingestion.** Streaming dedup, schema-id drift detection, a supervised restart loop, and a DLQ for rows that cannot be decoded.
-- **Validation before Spark.** Pandera contracts, quarantine, an issuer-prefixed Luhn PAN guard, and a content-hash file registry.
-- **Gated publishing.** WAP branches, match-rate and residual SLO gates, and idempotent MERGEs that make re-runs converge.
-- **Maker-checker corrections.** An append-only journal; DLQ replay requires a reason and an approver.
-- **Evidence, not vibes.** A 41-case hand-labelled answer key, a 10k sample-mix gate, and a 12.6M-row real-data benchmark.
-
-## Results
-
-### Dashboard
-
-Trino serves the reconciled Iceberg tables; Metabase visualizes them. The mart is ready for BI queries.
-
-```sql
-SELECT reconciliation_status, COUNT(*), SUM(amount_paise) / 100.0 AS rupees
-FROM nessie.db.webhooks
-GROUP BY reconciliation_status;
+```text
+Host: trino
+Port: 8080
+Catalog: nessie
+Schema: db
 ```
 
-![Dashboard KPI row](docs/img/dash-kpi-row.png)
-![Match rate by status](docs/img/dash-pie.png)
+For detailed configuration and troubleshooting, refer to [`docs/LOCAL_SETUP.md`](docs/LOCAL_SETUP.md).
 
-Full tour of all 11 cards: [docs/DASHBOARD.md](docs/DASHBOARD.md).
+## 10. Cloud Infrastructure
 
-### Benchmarks
+The repository includes LocalStack-based Terraform infrastructure to validate cloud infrastructure-as-code workflows without requiring a paid cloud deployment.
 
-Measured on real data: [thiru1711/Financial_Transactions](https://huggingface.co/datasets/thiru1711/Financial_Transactions)
-(13,305,915 card transactions) on 9 Oct 2026. Method, repro commands, and full tables: [docs/REAL_DATA.md](docs/REAL_DATA.md).
+The cloud-oriented architecture uses:
+- Amazon S3 for object storage.
+- AWS Glue for catalog integration.
+- AWS KMS for encryption-related infrastructure.
+- S3 lifecycle policies for storage management.
 
-| Suite | Result |
-| :--- | :--- |
-| Iceberg MERGE (single-node, 8g driver, 128 shuffles ≥5M) | 1M 50% **11.21s**, 5M 50% **19.81s**, 12M 50% **34.32s** (10%: 3.09 / 12.0 / 18.69s; bench slices ~94.7% due to tx-ordered sampling; end-to-end 89.98% — see below) |
-| Validation, 12.9M rows | polars **7.07M** / manual 2.93M / pandera 1.24M / pydantic 132k rows/sec |
-| Kafka producer (real ~150B records, acks=all, lz4) | **224,237 msgs/sec**; serial p50 0.75ms, p99 2.82ms |
-| Streaming ingestion (Kafka → Iceberg, 16 partitions) | **12,832 rows/sec** sustained over 120s |
-| Full-run mix, 12.9M rows | **94.71%** match rate (mix gate ≥85%) |
-| End-to-end batch (12.6M rows: validate + MERGE + mart) | **~5 min wall** (173s validate, 105s MERGE, 89.98% end-to-end) |
+The local Compose environment remains the supported deployment path.
 
-The loader injects ~10% exceptions by design (health gate ≥ 85%): bench slices show ~94.7% due to tx-ordered sampling, while the full 12.6M end-to-end run reports **89.98%** (11,368,871 / 12,635,227) — both are the mix working, not matcher error. The artifact behind every figure, including the ones that no longer have one, is recorded in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+## 11. Project Documentation
 
-## Status
+| Document | Description |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | System design and component interactions |
+| [Local Setup](docs/LOCAL_SETUP.md) | Environment configuration and execution |
+| [Data Dictionary](docs/DATA_DICTIONARY.md) | Dataset fields and reconciliation statuses |
+| [Dashboard](docs/DASHBOARD.md) | Analytics and dashboard walkthrough |
+| [Benchmarks](docs/BENCHMARKS.md) | Performance measurements and artifacts |
+| [Real Data Evaluation](docs/REAL_DATA.md) | Dataset, methodology, and reproducibility |
+| [Security Policy](SECURITY.md) | Security and data-handling information |
 
-Shipped: gated WAP batches with match-rate and late-SLA enforcement, the bank third leg, DLQ replay with maker-checker, PAN guard and file registry, provider-normalized settlements, the BI mart, and a 12.6M-row scale proof. CI blocks on unit and integration suites, coverage floors, `pip-audit` against a reviewed baseline, secret scanning, and Terraform checks.
+## 12. Current Scope
 
-Not built: Kubernetes manifests. Compose is the supported deployment path.
+Implemented capabilities include:
+- Event-driven webhook ingestion.
+- Avro-based event serialization and schema validation.
+- Duplicate detection and DLQ handling.
+- Provider-normalized settlement ingestion.
+- Three-source reconciliation with bank statement evidence.
+- Spark-based reconciliation and Iceberg MERGE operations.
+- WAP-based batch publishing and quality gates.
+- Maker-checker correction workflows.
+- Trino analytical queries and Metabase dashboards.
+- Large-scale performance evaluation.
 
-Security and secret handling: [SECURITY.md](SECURITY.md).
+Kubernetes manifests are not currently included. Docker Compose is the supported deployment approach.
 
 ## License
 
-CC BY 4.0 — see [LICENSE](LICENSE). Original code, docs, figures
-(`docs/fig/`) and aggregate metrics are yours to share/adapt with
-attribution. Excluded: third-party-derived data files
-(`data/real_thiru_full_*`, `data/samples/real_10k_*`,
-`data/settlement_*.csv`, `data/curated_*.csv`) — unlicensed upstream,
-never redistributed (see `SECURITY.md`); only aggregate counts are published.
+This project is licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)**.
+
+See [`LICENSE`](LICENSE) for details. Third-party-derived transaction datasets are excluded from redistribution; refer to [`SECURITY.md`](SECURITY.md) for the applicable restrictions.
