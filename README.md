@@ -1,220 +1,411 @@
 
 # Payment Reconciliation System
 
-An event-driven data engineering pipeline for validating payment transactions across gateways, settlement providers, and bank statements.
+An event-driven payment reconciliation pipeline designed to compare gateway transactions, settlement records, and bank statement evidence.
 
-The system brings together streaming ingestion, schema validation, distributed event processing, and lakehouse-based reconciliation to identify financial discrepancies and maintain an auditable transaction record.
+The project combines streaming ingestion, schema-based event serialization, distributed processing, and Apache Iceberg to identify settlement discrepancies, handle duplicate events, and maintain traceable reconciliation records.
 
-**Core technologies:** Python · Apache Kafka · Avro · Apache Spark · Apache Iceberg · MinIO · Project Nessie · Trino · Metabase · Docker
+**Technology Stack:** Python · Apache Kafka / Redpanda · Apache Avro · Apache Spark · Apache Iceberg · Project Nessie · MinIO · Trino · Metabase · Apache Airflow · Docker
 
 ---
 
-## 1. The Problem
+## Table of Contents
 
-A successful payment does not necessarily mean that the merchant has received the correct settlement.
+1. [Overview](#1-overview)
+2. [The Reconciliation Problem](#2-the-reconciliation-problem)
+3. [System Architecture](#3-system-architecture)
+4. [Data Ingestion](#4-data-ingestion)
+5. [Reconciliation Workflow](#5-reconciliation-workflow)
+6. [Fee Calculation](#6-fee-calculation)
+7. [Reconciliation Results](#7-reconciliation-results)
+8. [Data Quality and Reliability](#8-data-quality-and-reliability)
+9. [Lakehouse and Data Publishing](#9-lakehouse-and-data-publishing)
+10. [Analytics and Querying](#10-analytics-and-querying)
+11. [Performance Evaluation](#11-performance-evaluation)
+12. [Local Development Setup](#12-local-development-setup)
+13. [Available Development Commands](#13-available-development-commands)
+14. [Cloud Infrastructure](#14-cloud-infrastructure)
+15. [Security Considerations](#15-security-considerations)
+16. [Project Scope](#16-project-scope)
+17. [License](#17-license)
 
-A payment typically generates information across three independent systems:
+---
 
-- **Payment gateway:** Records the amount collected from the customer.
-- **Settlement provider:** Reports the amount payable to the merchant after applicable charges.
-- **Bank statement:** Confirms the amount actually credited to the merchant's account.
+## 1. Overview
 
-These records may arrive at different times, use different formats, and contain inconsistent transaction references.
+Payment reconciliation is the process of verifying whether transactions recorded by a payment gateway correspond to the amounts reported by settlement providers and ultimately credited to a merchant's bank account.
 
-Manual reconciliation makes it difficult to identify:
-- Incorrect settlement amounts and fee deductions.
-- Missing or delayed transaction records.
-- Duplicate payment and settlement entries.
-- Currency and transaction-reference inconsistencies.
-- Reversals and unresolved transactions.
-- Differences between provider settlements and actual bank credits.
+This project implements a multi-source reconciliation workflow that processes:
 
-This project addresses these issues through an automated, multi-source reconciliation pipeline.
+- Payment gateway webhook events.
+- Payment provider settlement records.
+- Bank statement evidence in MT940 format.
 
-## 2. System Overview
+The pipeline combines event-driven ingestion with batch processing to identify mismatches, calculate expected settlement amounts, detect duplicate records, and classify unresolved transactions.
 
-The pipeline processes payment information through two primary ingestion paths:
+### Key capabilities
 
-| Processing path | Input | Responsibility |
-|---|---|---|
-| Streaming | Payment gateway webhooks | Capture, decode, deduplicate, and persist transaction events |
-| Batch | Settlement CSV files | Validate provider records and reconcile them against stored transactions |
-| Evidence | MT940 bank statements | Independently verify settlement credits |
+| Capability | Implementation |
+|---|---|
+| Event ingestion | Webhooks and Kafka-compatible streaming |
+| Event serialization | Apache Avro |
+| Schema validation | Schema-based event contracts |
+| Batch ingestion | Provider settlement files |
+| Data validation | Pandera and Pydantic |
+| Distributed processing | Apache Spark |
+| Table storage | Apache Iceberg |
+| Catalog management | Project Nessie |
+| Duplicate handling | Deduplication and idempotent processing |
+| Failure handling | Dead Letter Queue |
+| Controlled publishing | Write-Audit-Publish |
+| Analytical queries | Trino |
+| Visualization | Metabase |
 
-All three sources contribute to a centralized Apache Iceberg table.
+---
 
-The reconciliation output is made available through Trino and Metabase for analytical queries and monitoring.
+## 2. The Reconciliation Problem
 
-## 3. Architecture
+A payment marked successful by a gateway does not necessarily mean that the merchant received the expected amount.
+
+Consider a transaction of ₹1,000.
+
+The gateway records ₹1,000 as collected, while the settlement provider may deduct its processing fee and applicable GST before transferring the remaining amount.
+
+Consequently, three independent records must be compared:
+
+| Source | Information recorded |
+|---|---|
+| Payment gateway | Original transaction amount and payment status |
+| Settlement provider | Settlement amount and applicable deductions |
+| Bank statement | Actual amount credited to the merchant |
+
+Differences can arise from:
+
+- Incorrect fee deductions.
+- Missing webhook events.
+- Delayed settlement records.
+- Duplicate transactions.
+- Currency inconsistencies.
+- Refunds and reversals.
+- Incorrect or incomplete bank credits.
+
+The objective is to identify these differences systematically rather than relying on manual spreadsheet comparisons.
+
+---
+
+## 3. System Architecture
+
+The system separates transaction ingestion from settlement processing.
+
+Gateway events follow a streaming ingestion path, while settlement files and bank statement evidence are processed through the batch pipeline.
+
+Both paths contribute to the reconciliation dataset stored in Apache Iceberg.
 
 ```mermaid
 flowchart TD
+
     A[Payment Gateway] --> B[Webhook Producer]
-    B --> C[Apache Kafka / Redpanda]
-    C --> D[Avro Schema Validation]
-    D --> E[Deduplication and DLQ]
-    E --> F[Apache Iceberg]
 
-    G[Settlement Providers] --> H[Settlement CSV]
-    H --> I[Pandera Validation]
+    B --> C[Kafka / Redpanda]
+
+    C --> D[Avro Serialization and Validation]
+
+    D --> E[Streaming Ingestion]
+
+    E --> F[Deduplication and DLQ]
+
+    G[Settlement Providers] --> H[Settlement Files]
+
+    H --> I[Input Validation]
+
     I --> J[Apache Spark]
-    J --> F
 
-    K[Bank Statements] --> L[MT940 Processing]
+    K[Bank Statements] --> L[MT940 Parsing]
+
     L --> J
 
-    F --> M[Reconciliation MERGE]
-    M --> N[WAP Branch and Quality Gates]
-    N --> O[Published Iceberg Table]
+    F --> M[Apache Iceberg]
 
-    O --> P[Trino]
-    P --> Q[Metabase Dashboard]
+    J --> M
+
+    M --> N[Reconciliation Engine]
+
+    N --> O[Fee and Settlement Validation]
+
+    O --> P[WAP Quality Checks]
+
+    P --> Q[Published Iceberg Data]
+
+    Q --> R[Trino]
+
+    R --> S[Metabase]
 ```
 
-### Technology responsibilities
+### Component responsibilities
 
-| Component | Purpose |
+| Component | Responsibility |
 |---|---|
-| Webhooks | Receive payment transaction events |
-| Apache Kafka / Redpanda | Decouple producers and consumers through event streaming |
-| Apache Avro | Serialize events using schema-based contracts |
-| Dead Letter Queue | Isolate records that cannot be decoded or processed |
-| Pandera | Validate incoming settlement data |
-| Apache Spark | Execute large-scale batch transformations and reconciliation |
-| Apache Iceberg | Maintain structured transactional datasets |
-| Project Nessie | Manage catalog references and isolated table branches |
-| MinIO | Provide S3-compatible object storage locally |
-| Trino | Query reconciled datasets |
-| Metabase | Visualize reconciliation results |
+| Webhook producer | Publishes incoming payment events |
+| Kafka / Redpanda | Provides distributed event streaming |
+| Apache Avro | Defines structured event serialization |
+| Schema validation | Checks event compatibility and schema evolution |
+| Spark | Processes settlement and reconciliation workloads |
+| Pandera | Validates incoming tabular data |
+| Apache Iceberg | Stores transaction and reconciliation datasets |
+| Project Nessie | Provides catalog references and branch management |
+| MinIO | Provides S3-compatible object storage |
+| Trino | Enables SQL-based analytical access |
+| Metabase | Provides a visualization layer |
+| Apache Airflow | Supports workflow orchestration |
 
-## 4. Transaction Processing Lifecycle
+---
 
-### Stage 1 — Event ingestion
+## 4. Data Ingestion
 
-Payment gateway events enter the system through webhooks.
+The system uses separate ingestion paths for transaction events and settlement records.
 
-The streaming producer publishes events to Kafka using Avro serialization. Consumers validate the incoming schema, process transaction identifiers, and prevent duplicate records from entering the reconciliation dataset.
+### 4.1 Streaming ingestion — Payment webhooks
 
-Records that cannot be decoded are routed to a Dead Letter Queue (DLQ).
+Payment gateway events are published to Kafka-compatible infrastructure.
 
-### Stage 2 — Settlement ingestion
+The event processing path includes:
 
-Settlement files are received from payment providers and validated before Spark processing.
+1. Receiving payment event records.
+2. Serializing events using Avro.
+3. Validating the event schema.
+4. Processing transaction identifiers.
+5. Detecting duplicate records.
+6. Persisting accepted records.
+7. Isolating undecodable records through a Dead Letter Queue.
 
-The pipeline supports provider-normalized settlement data for Razorpay, Cashfree, and PayU.
+Avro provides a structured serialization contract, helping maintain consistency between event producers and consumers.
 
-Validation covers data contracts, required fields, transaction identifiers, and other integrity checks. Invalid records are quarantined instead of silently entering the reconciliation process.
+Schema evolution checks help identify changes that could affect downstream processing.
 
-### Stage 3 — Fee calculation
+**Important:** The repository contains a webhook signature-verification helper, but it is not currently integrated into the streaming ingestion path. Therefore, the ingestion pipeline should not be described as independently authenticating gateway webhook signatures.
 
-The expected settlement amount is calculated using integer-based paise arithmetic.
+### 4.2 Batch ingestion — Settlement records
 
-For example, consider a ₹1,000 card transaction:
+Settlement records are loaded from provider files and validated before reconciliation.
 
-| Description | Amount |
-|---|---:|
-| Original transaction | ₹1,000.00 |
-| MDR (2%) | ₹20.00 |
-| GST on MDR (18%) | ₹3.60 |
-| Expected settlement | ₹976.40 |
+The project includes normalized settlement handling for providers such as:
 
-The calculation is performed using integer arithmetic to avoid floating-point precision errors.
+- Razorpay
+- Cashfree
+- PayU
+
+The validation layer checks data structure, required fields, transaction identifiers, and record integrity.
+
+Invalid records are separated for investigation rather than being treated as valid settlement entries.
+
+### 4.3 Bank statement ingestion
+
+Bank statement information provides independent evidence of the actual settlement credit.
+
+The project includes MT940 statement processing to extract relevant transaction information for reconciliation.
+
+This introduces a third verification point beyond the gateway and settlement provider records.
+
+---
+
+## 5. Reconciliation Workflow
+
+The reconciliation process follows a sequence of ingestion, validation, matching, exception classification, and controlled publishing.
+
+### Step 1 — Capture gateway transactions
+
+Webhook events are processed and stored in the transaction dataset.
+
+Transaction identifiers and event information are retained for downstream matching.
+
+### Step 2 — Load settlement records
+
+Settlement files are validated and transformed into a normalized structure.
+
+Records that fail validation are quarantined for investigation.
+
+### Step 3 — Calculate expected settlement
+
+The expected net settlement is derived from the original transaction amount and the applicable merchant fee configuration.
+
+### Step 4 — Match independent records
+
+The reconciliation engine compares gateway transactions with settlement records and available bank statement evidence.
+
+The matching process evaluates:
+
+- Transaction identifiers.
+- Original transaction amounts.
+- Expected settlement amounts.
+- Actual settlement amounts.
+- Fee deductions.
+- Currency consistency.
+- Duplicate records.
+- Refund and reversal information.
+- Missing or delayed records.
+
+### Step 5 — Classify discrepancies
+
+Transactions are assigned reconciliation outcomes based on the available evidence.
+
+Unresolved differences are retained as exceptions for investigation.
+
+### Step 6 — Publish validated results
+
+Reconciliation output is written through an isolated Iceberg branch and subjected to quality checks before publication.
+
+This keeps incomplete reconciliation runs separate from the published dataset.
+
+---
+
+## 6. Fee Calculation
+
+The expected settlement amount is calculated using integer-based paise arithmetic to avoid floating-point precision issues.
+
+### Example
+
+Assume a card transaction of ₹1,000 with:
+
+- MDR: 2%
+- GST on MDR: 18%
+
+| Description | Calculation | Amount |
+|---|---|---:|
+| Original transaction | — | ₹1,000.00 |
+| MDR | 2% of ₹1,000 | ₹20.00 |
+| GST | 18% of ₹20 | ₹3.60 |
+| Expected settlement | ₹1,000 − ₹20 − ₹3.60 | ₹976.40 |
+
+### Integer arithmetic implementation
 
 ```python
-fee_before_gst = (amount_paise * mdr_bps + 5000) // 10000
-gst_paise = (fee_before_gst * gst_bps + 5000) // 10000
-net_paise = amount_paise - fee_before_gst - gst_paise
+fee_before_gst = (
+    amount_paise * mdr_bps + 5000
+) // 10000
+
+gst_paise = (
+    fee_before_gst * gst_bps + 5000
+) // 10000
+
+net_paise = (
+    amount_paise - fee_before_gst - gst_paise
+)
 ```
 
-The system also supports versioned rate cards, effective dates, and merchant-specific overrides.
+Here:
 
-### Stage 4 — Multi-source reconciliation
+- `amount_paise` represents the original transaction amount in paise.
+- `mdr_bps` represents the MDR rate in basis points.
+- `gst_bps` represents the GST rate in basis points.
+- `net_paise` represents the expected settlement amount.
 
-The batch pipeline compares gateway transactions with provider settlement records and bank statement evidence.
+The project also includes versioned rate-card handling, effective dates, and merchant-specific overrides.
 
-It evaluates:
-- Transaction identity and amount consistency.
-- Expected versus actual fee deductions.
-- Missing webhook and settlement records.
-- Duplicate transaction entries.
-- Currency mismatches.
-- Reversals and late-arriving records.
-- Actual bank credit evidence.
+---
 
-Reconciliation is performed through Apache Spark and Iceberg MERGE operations.
+## 7. Reconciliation Results
 
-### Stage 5 — Controlled publishing
+The reconciliation engine classifies transactions according to their processing and matching outcomes.
 
-The pipeline uses a Write-Audit-Publish (WAP) approach.
-
-Each batch is written to an isolated Iceberg branch rather than immediately modifying the production reference.
-
-Before publishing, the pipeline evaluates quality conditions such as:
-- Minimum reconciliation match rate.
-- Residual and exception thresholds.
-- Late transaction SLA conditions.
-
-A batch is published to `main` only when the required checks pass. Failed batches do not become visible through the production table reference.
-
-This prevents incomplete or invalid reconciliation runs from being published.
-
-## 5. Reconciliation Outcomes
-
-Each transaction receives a status based on the validation and matching results.
-
-| Status | Meaning |
+| Status | Description |
 |---|---|
-| `MATCHED` | Transaction and settlement are reconciled with required evidence |
-| `EXCEPTION_FEE_MISMATCH` | Actual settlement differs from expected fee-adjusted amount |
+| `MATCHED` | Transaction and settlement satisfy the reconciliation conditions |
+| `EXCEPTION_FEE_MISMATCH` | Actual settlement differs from the expected fee-adjusted amount |
 | `EXCEPTION_MISSING_WEBHOOK` | Corresponding gateway event is unavailable |
-| `EXCEPTION_MISSING_BANK_STATEMENT` | Independent bank evidence is unavailable |
-| `EXCEPTION_DUPLICATE_SETTLEMENT` | Duplicate settlement entry detected |
+| `EXCEPTION_MISSING_BANK_STATEMENT` | Independent bank statement evidence is unavailable |
+| `EXCEPTION_DUPLICATE_SETTLEMENT` | Duplicate settlement record detected |
 | `EXCEPTION_DUPLICATE_WEBHOOK` | Duplicate webhook event detected |
-| `EXCEPTION_INVALID` | Record fails validation |
-| `EXCEPTION_CURRENCY_MISMATCH` | Transaction currencies are inconsistent |
+| `EXCEPTION_INVALID` | Record failed validation |
+| `EXCEPTION_CURRENCY_MISMATCH` | Transaction currency information is inconsistent |
 | `EXCEPTION_LATE_UNRESOLVED` | Transaction remains unresolved beyond the configured SLA |
 | `EXCEPTION_REVERSAL` | Reversal-related discrepancy detected |
 | `PENDING_RECONCILIATION` | Transaction is awaiting reconciliation |
 
-The complete field definitions and status descriptions are maintained in [`docs/DATA_DICTIONARY.md`](docs/DATA_DICTIONARY.md).
+These outcomes help separate successfully reconciled transactions from records requiring further investigation.
 
-## 6. Reliability and Data Integrity
+---
 
-The system incorporates several controls to make repeated processing and failure recovery safer.
+## 8. Data Quality and Reliability
 
-**Idempotent processing**
+Financial reconciliation requires consistent data processing, controlled failure handling, and traceable corrections.
 
-Repeated batch execution uses idempotent MERGE operations to avoid creating duplicate transaction records.
+The project incorporates the following mechanisms.
 
-**Schema enforcement**
+### Idempotent processing
 
-Avro schema validation and schema-ID drift detection protect the streaming ingestion path from incompatible event contracts.
+Repeated batch processing uses Iceberg MERGE operations to avoid unnecessary duplicate transaction records.
 
-**Duplicate detection**
+### Schema validation
 
-Streaming deduplication and batch-level duplicate checks identify repeated webhook and settlement records.
+Avro-based event contracts and schema evolution checks help identify incompatible event changes.
 
-**Dead Letter Queue**
+### Duplicate detection
 
-Undecodable streaming records are isolated for investigation and controlled replay.
+The ingestion and reconciliation paths include duplicate detection to identify repeated webhook and settlement records.
 
-**Maker-checker controls**
+### Dead Letter Queue
 
-DLQ replay requires a documented reason and an approver. Corrections are maintained through an append-only journal.
+Records that cannot be decoded are isolated for investigation and controlled replay.
 
-**Input validation**
+### Input validation
 
-Pandera contracts, quarantine handling, an issuer-prefixed Luhn PAN guard, and a content-hash file registry strengthen input integrity.
+Pandera and Pydantic validation help enforce data contracts and reject invalid input records.
 
-**Controlled data publication**
+### File integrity
 
-WAP branches and reconciliation quality gates prevent failed batch runs from being published to the production reference.
+A content-hash-based file registry supports duplicate file detection and processing traceability.
 
-## 7. Analytics and Monitoring
+### PAN validation
 
-Reconciled Iceberg data is queried through Trino and exposed through Metabase.
+The project includes an issuer-prefixed Luhn PAN guard at the batch boundary. Card numbers are not intended to enter the reconciliation pipeline; last-four and issuer information are used instead.
 
-Example query:
+### Maker-checker corrections
+
+Correction workflows require a reason and an approver.
+
+Corrections are recorded through an append-only journal to preserve an audit trail.
+
+---
+
+## 9. Lakehouse and Data Publishing
+
+Apache Iceberg provides the table storage layer for transaction and reconciliation data.
+
+Project Nessie manages catalog references and supports isolated branches for controlled data publishing.
+
+### Write-Audit-Publish (WAP)
+
+The pipeline follows a WAP-style workflow:
+
+1. Write the reconciliation output to an isolated branch.
+2. Execute validation and quality checks.
+3. Evaluate reconciliation and exception thresholds.
+4. Publish the validated branch to the production reference.
+5. Keep failed batches from becoming visible through the published reference.
+
+This approach helps separate data processing from data publication.
+
+### Why Apache Iceberg?
+
+Iceberg provides table-level capabilities useful for analytical data pipelines:
+
+- Transactional table operations.
+- Schema evolution.
+- Snapshot-based table history.
+- MERGE operations.
+- Metadata-based table management.
+
+These capabilities support repeatable reconciliation workloads and controlled dataset updates.
+
+---
+
+## 10. Analytics and Querying
+
+The published Iceberg datasets can be queried through Trino and exposed through Metabase.
+
+This provides a SQL-based interface for investigating transaction outcomes and monitoring reconciliation results.
+
+### Example analytical query
 
 ```sql
 SELECT
@@ -226,17 +417,25 @@ GROUP BY reconciliation_status
 ORDER BY transaction_count DESC;
 ```
 
-The analytical layer supports transaction-level investigation and aggregate reconciliation monitoring.
+This query provides a transaction count and aggregate amount for each reconciliation status.
 
-See [`docs/DASHBOARD.md`](docs/DASHBOARD.md) for the dashboard walkthrough.
+The analytical layer can be used to investigate:
 
-## 8. Performance Evaluation
+- Successfully reconciled transactions.
+- Fee-related discrepancies.
+- Missing transaction records.
+- Duplicate events.
+- Unresolved settlement differences.
 
-The implementation has been evaluated using a real financial transaction dataset containing approximately 13.3 million card transactions.
+---
 
-The following results are reported in the repository's benchmark documentation.
+## 11. Performance Evaluation
 
-| Evaluation | Measured result |
+The project reports performance measurements using a financial transaction dataset containing approximately 13.3 million card transactions.
+
+### Reported performance results
+
+| Evaluation | Reported result |
 |---|---:|
 | Kafka producer throughput | 224,237 messages/sec |
 | Kafka-to-Iceberg ingestion | 12,832 rows/sec |
@@ -250,25 +449,27 @@ The following results are reported in the repository's benchmark documentation.
 | Full-run reconciliation match rate | 94.71% |
 | End-to-end reconciliation rate | 89.98% |
 
-The full 12.6M-row end-to-end run completed in approximately five minutes, including validation, reconciliation, and analytical mart generation.
+The reported full end-to-end run processed approximately 12.6 million rows in around five minutes, including validation, reconciliation, and analytical mart generation.
 
-**Benchmark interpretation:** The 94.71% result represents the benchmark mix gate, whereas 89.98% is the reported end-to-end reconciliation result. They are separate measurements, not interchangeable accuracy figures.
+**Interpreting the results:** The 94.71% figure represents the benchmark mix gate, while 89.98% represents the reported end-to-end reconciliation rate. These are different measurements and should not be interpreted as interchangeable accuracy metrics.
 
-Detailed methodology and reproducibility instructions are available in [`docs/REAL_DATA.md`](docs/REAL_DATA.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Performance depends on hardware, dataset characteristics, and execution configuration. The figures are project-reported measurements, not universal throughput guarantees.
 
-## 9. Running Locally
+---
 
-The project provides a Docker-based local environment using MinIO, Nessie, Redpanda, Trino, and Metabase.
+## 12. Local Development Setup
+
+The project provides a Docker Compose environment for its local infrastructure.
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python
-- pip
+- Python 3.10–3.12
+- Docker
+- Docker Compose
+- `uv` package manager
+- Git
 
-### Setup
-
-Clone the repository:
+### Step 1 — Clone the repository
 
 ```bash
 git clone https://github.com/abhinavpajith/-Payment-Reconciliation-System_APA.git
@@ -276,90 +477,170 @@ git clone https://github.com/abhinavpajith/-Payment-Reconciliation-System_APA.gi
 cd -Payment-Reconciliation-System_APA
 ```
 
-Create the environment configuration:
+### Step 2 — Configure environment variables
+
+Create a local environment file:
 
 ```bash
 cp .env.example .env
 ```
 
-Start the supporting services:
+Set the required local configuration, including a strong `MINIO_ROOT_PASSWORD`.
+
+Keep `.env` private and do not commit credentials or secrets.
+
+### Step 3 — Install dependencies
+
+Install the project dependencies using the committed lockfile:
+
+```bash
+uv sync --extra dev
+```
+
+This creates the project virtual environment and installs the development dependencies.
+
+### Step 4 — Start local infrastructure
 
 ```bash
 docker compose up -d
 ```
 
-Install the project and development dependencies:
+The Docker Compose configuration defines the following services:
+
+- Redpanda
+- MinIO
+- Project Nessie
+- Trino
+- Metabase
+
+### Step 5 — Wait for service readiness
 
 ```bash
-pip install -e ".[dev]"
+make wait
 ```
 
-Execute the reconciliation pipeline:
+### Step 6 — Run automated tests
 
 ```bash
-python -m src.pipeline --date 2026-09-04
+make test
 ```
 
-### Access the services
+### Step 7 — Run the reconciliation pipeline
 
-| Service | Local endpoint |
-|---|---|
-| Trino | http://localhost:8080 |
-| Metabase | http://localhost:3001 |
-
-For Metabase, configure the Trino connection with:
-
-```text
-Host: trino
-Port: 8080
-Catalog: nessie
-Schema: db
+```bash
+make pipeline DATE=2026-09-04
 ```
 
-For detailed configuration and troubleshooting, refer to [`docs/LOCAL_SETUP.md`](docs/LOCAL_SETUP.md).
+Replace the date with the required processing date.
 
-## 10. Cloud Infrastructure
+**Local setup note:** The Compose configuration mounts Trino configuration files from `trino/`, while the Makefile references project directories such as `src/`, `tests/`, and `dags/`. Ensure these paths are present in your checkout before executing the corresponding commands.
 
-The repository includes LocalStack-based Terraform infrastructure to validate cloud infrastructure-as-code workflows without requiring a paid cloud deployment.
+---
 
-The cloud-oriented architecture uses:
-- Amazon S3 for object storage.
-- AWS Glue for catalog integration.
-- AWS KMS for encryption-related infrastructure.
-- S3 lifecycle policies for storage management.
+## 13. Available Development Commands
 
-The local Compose environment remains the supported deployment path.
+The repository includes a Makefile for common development and validation tasks.
 
-## 11. Project Documentation
-
-| Document | Description |
+| Command | Purpose |
 |---|---|
-| [Architecture](docs/ARCHITECTURE.md) | System design and component interactions |
-| [Local Setup](docs/LOCAL_SETUP.md) | Environment configuration and execution |
-| [Data Dictionary](docs/DATA_DICTIONARY.md) | Dataset fields and reconciliation statuses |
-| [Dashboard](docs/DASHBOARD.md) | Analytics and dashboard walkthrough |
-| [Benchmarks](docs/BENCHMARKS.md) | Performance measurements and artifacts |
-| [Real Data Evaluation](docs/REAL_DATA.md) | Dataset, methodology, and reproducibility |
-| [Security Policy](SECURITY.md) | Security and data-handling information |
+| `make help` | Display available commands |
+| `make install` | Install dependencies using the UV lockfile |
+| `make lock` | Refresh dependency lockfile |
+| `make up` | Start Docker services |
+| `make down` | Stop Docker services and remove volumes |
+| `make wait` | Wait for local services to become ready |
+| `make test` | Run unit tests |
+| `make coverage` | Run tests with the configured coverage gate |
+| `make integration` | Run integration tests |
+| `make lint` | Run Ruff linting |
+| `make format` | Format Python source files |
+| `make typecheck` | Run MyPy type checking |
+| `make accuracy` | Run the sample-mix performance check |
+| `make regression` | Compare the mix result against its baseline |
+| `make bench` | Run the full benchmark suite |
+| `make regression-full` | Compare full benchmark results against the baseline |
+| `make pipeline` | Execute the daily reconciliation pipeline |
+| `make clean` | Remove Python cache files |
 
-## 12. Current Scope
+---
 
-Implemented capabilities include:
-- Event-driven webhook ingestion.
-- Avro-based event serialization and schema validation.
+## 14. Cloud Infrastructure
+
+The repository includes LocalStack-based infrastructure configuration for local testing of selected AWS-oriented workflows.
+
+The cloud infrastructure configuration covers:
+
+- Amazon S3-compatible object storage workflows.
+- AWS Glue catalog integration.
+- AWS KMS-related infrastructure.
+- Storage lifecycle configuration.
+
+LocalStack can be started alongside the primary Compose stack:
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.localstack.yml \
+  up -d
+```
+
+This provides a local environment for testing infrastructure configuration without requiring a paid cloud deployment.
+
+The primary supported environment remains local Docker Compose. The presence of infrastructure configuration should not be interpreted as evidence of a production AWS deployment.
+
+---
+
+## 15. Security Considerations
+
+The project is designed as a local-first development environment, not as a production-hardened financial platform.
+
+Important considerations:
+
+- Local services use development-oriented credentials and configurations.
+- Docker-published service ports are bound to loopback addresses.
+- The local infrastructure does not provide TLS across all services.
+- Webhook signature verification is implemented as a helper but is not wired into the current ingestion path.
+- Sensitive transaction information requires appropriate protection, retention, and access controls before any shared deployment.
+- Kafka authentication and schema-registry enforcement require explicit configuration where needed.
+- Corrections and DLQ deletion operations require documented reasons and approval.
+
+For vulnerability reporting and the complete security policy, see [SECURITY.md](SECURITY.md).
+
+---
+
+## 16. Project Scope
+
+The project brings together several data engineering concepts within a financial reconciliation workflow.
+
+### Implemented project areas
+
+- Event-driven payment webhook ingestion.
+- Avro-based event serialization.
+- Schema validation and evolution handling.
+- Settlement file validation.
+- MT940 bank statement processing.
+- Integer-based fee calculation.
+- Spark-based reconciliation.
+- Apache Iceberg table operations.
+- Nessie branch-based data publishing.
 - Duplicate detection and DLQ handling.
-- Provider-normalized settlement ingestion.
-- Three-source reconciliation with bank statement evidence.
-- Spark-based reconciliation and Iceberg MERGE operations.
-- WAP-based batch publishing and quality gates.
 - Maker-checker correction workflows.
-- Trino analytical queries and Metabase dashboards.
-- Large-scale performance evaluation.
+- Trino-based analytical querying.
+- Metabase integration.
+- Performance and regression evaluation.
+- Docker-based local infrastructure.
+- LocalStack-based cloud infrastructure testing.
 
-Kubernetes manifests are not currently included. Docker Compose is the supported deployment approach.
+### Deployment boundary
 
-## License
+The project provides a local development and evaluation environment. It should not be represented as a production-ready payment platform or as a fully deployed cloud-native service.
 
-This project is licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)**.
+---
 
-See [`LICENSE`](LICENSE) for details. Third-party-derived transaction datasets are excluded from redistribution; refer to [`SECURITY.md`](SECURITY.md) for the applicable restrictions.
+## 17. License
+
+This project is licensed under the **Creative Commons Attribution 4.0 International (CC BY 4.0)** license.
+
+See [LICENSE](LICENSE) for the complete license terms.
+
+Third-party-derived transaction datasets may have separate usage and redistribution restrictions. Refer to [SECURITY.md](SECURITY.md) for the documented data provenance and handling considerations.
